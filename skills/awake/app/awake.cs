@@ -4,7 +4,10 @@
 #:property Nullable=enable
 #:property PublishAot=false
 #:property PublishTrimmed=false
-// awake.cs - single-file keep-awake + zero-light dark overlay (v7: display-on request).
+// awake.cs - single-file keep-awake + zero-light dark overlay (v7: display-on request;
+//   v7.1 renewal-race fix: renew-wait lead = max(15 min, window/4) (override --lead), and a
+//   start that lands after the worker retired announces 'RENEWAL MISSED - WINDOW HAD
+//   EXPIRED' instead of silently re-arming LIT (re-dark stays a deliberate human step).
 //   run: awake.exe <verb> [options]   verbs: start stop status renew-wait selftest help
 //   ('run' is the internal detached worker)
 //
@@ -44,7 +47,8 @@
 //   threads): a stalled disk/AV scan may never delay input handling. The 1 s tick body
 //   NEVER throws out (try/catch + ALARM log) - a dead tick once meant a stuck overlay.
 // - All files: %LOCALAPPDATA%\Awake\ (keeper.json mailbox CLI->worker, status.json mirror
-//   worker->CLI, awake.log async journal, renewtimer.json renewal-alarm box).
+//   worker->CLI, awake.log async journal, renewtimer.json renewal-alarm box, retired.json
+//   expired-window trail: written only on a window retire, consumed by the next start).
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -95,11 +99,19 @@ sealed class Opts
 {
     public string Verb = "";
     public int Minutes, Idle = 180;
+    public int Lead;   // renew-wait only: 0 = default lead
     public bool Dark, Json, NoTray;
     public string StateDir = DefaultDir();
 
     public static string DefaultDir() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Awake");
+
+    // Renewal lead (TASK-renewal-race, 2026-12-01): renew-wait fired at window-5 min and the AGENT's
+    // renewal start landed 6+ min after the tick - AFTER the worker logged 'EXIT: retired'. A lead
+    // must fit one full agent notice->command turn, so default = max(15 min, window/4); --lead
+    // overrides. Reacting anywhere inside the lead still finds a LIVE worker to extend.
+    public static int EffectiveLead(int minutes, int leadOverride) =>
+        leadOverride > 0 ? leadOverride : Math.Max(15, minutes / 4);
 
     public static Opts Parse(string[] args)
     {
@@ -111,6 +123,7 @@ sealed class Opts
             {
                 case "--minutes" or "-m": o.Minutes = int.Parse(args[++i]); break;
                 case "--idle": o.Idle = int.Parse(args[++i]); break;
+                case "--lead": o.Lead = int.Parse(args[++i]); break;
                 case "--heartbeat":
                     throw new ArgumentException("--heartbeat was removed in v7: the keep-awake is a display-on request now, " +
                                                 "not an F15 cadence - drop the flag (it used to mean 'F15 every N s').");
@@ -123,6 +136,8 @@ sealed class Opts
         }
         if ((o.Verb == "start" || o.Verb == "run" || o.Verb == "renew-wait") && (o.Minutes < 1 || o.Minutes > 1440))
             throw new ArgumentException("--minutes 1..1440 is required for start/run/renew-wait");
+        if (o.Lead != 0 && (o.Lead < 1 || o.Lead > 1440)) throw new ArgumentException("--lead must be 1..1440 (minutes of renewal notice)");
+        if (o.Lead != 0 && o.Verb != "renew-wait") throw new ArgumentException("--lead only applies to renew-wait");
         if (o.Idle < 15 || o.Idle > 3600) throw new ArgumentException("--idle must be 15..3600");
         return o;
     }
@@ -154,6 +169,19 @@ sealed class StatusMirror
     [JsonPropertyName("hold")] public string Hold = "active";
     [JsonPropertyName("humanIdle")] public double HumanIdle;
     [JsonPropertyName("updatedAt")] public string UpdatedAt = "";
+}
+
+// Written ONLY when a worker retires because its WINDOW ENDED (never on stop - a deliberate
+// stop is not a missed renewal). The trail lets the next 'start' recognize the renewal that
+// lost the race against the retire (TASK-renewal-race): without it a missed extend is
+// indistinguishable from a normal fresh arm and the dark phase dies silently.
+sealed class RetiredTrail
+{
+    [JsonPropertyName("pid")] public int Pid;
+    [JsonPropertyName("mode")] public string Mode = "keeper";   // the mode the dead worker was in
+    [JsonPropertyName("minutes")] public int Minutes;
+    [JsonPropertyName("until")] public string? Until;
+    [JsonPropertyName("retiredAt")] public string RetiredAt = "";
 }
 
 internal static class Keeper
@@ -245,6 +273,23 @@ internal static class Keeper
             WriteAtomic(StatusPath(o), JsonSerializer.Serialize(m, J));
         }
         catch { /* mirror is best-effort */ }
+    }
+
+    public static string RetiredPath(Opts o) => Path.Combine(o.StateDir, "retired.json");
+
+    public static RetiredTrail? LoadRetired(Opts o)
+    {
+        if (TryReadAllText(RetiredPath(o), out var txt) != ReadResult.Ok || txt == null) return null;
+        try { return JsonSerializer.Deserialize<RetiredTrail>(txt, J); } catch { return null; }
+    }
+    public static void SaveRetired(Opts o, RetiredTrail t)
+    {
+        try
+        {
+            Directory.CreateDirectory(o.StateDir);
+            WriteAtomic(RetiredPath(o), JsonSerializer.Serialize(t, J));
+        }
+        catch { /* best-effort: a lost trail costs only the notice, never protection */ }
     }
 
     // Journal is ASYNC: callers only enqueue - the retrying, shared-safe append happens on
@@ -360,7 +405,10 @@ awake - keep-awake (display-on request) + zero-light dark overlay (files: %LOCAL
         The request is held on AC only: unplugging RELEASES it (logged loudly), re-plugging
         re-takes it (the overlay never wakes on re-plug - only human input wakes it).
         Re-running start while live = EXTEND the window (never re-blanks; pass --dark only
-        if you also want to turn the overlay ON on a live keeper).
+        if you also want to turn the overlay ON on a live keeper). A start that finds NO live
+        worker but a JUST-retired window prints '*** RENEWAL MISSED: WINDOW HAD EXPIRED' - the
+        renewal landed after the retire, so this is a FRESH arm; a retired DARK window means
+        the dark phase is LOST and re-darking stays deliberate: stop + start --minutes N --dark.
   stop  cooperative stop: flips the mailbox; the worker exits itself (force-kill after 5 s).
         The worker shows a tray icon (status tooltip + Hide + Open log + Stop) while
         running; --no-tray hides it. 'Hide black screen (keep armed)' dismisses the overlay
@@ -368,8 +416,12 @@ awake - keep-awake (display-on request) + zero-light dark overlay (files: %LOCAL
         In dark phase the overlay covers the taskbar - any human input wakes it first,
         THEN the tray is reachable. CLI 'stop' always works.
   status [--json]   RUNNING + hold state + phase + human idle + retire time.
-  renew-wait --minutes N   sleep (N-5) min then exit - run as agent background job; its
-        completion is the agent's renewal alarm. Renew with 'start --minutes N' (NO --dark).
+  renew-wait --minutes N [--lead L]
+        sleep until ~L min remain in the armed window, then exit - run as agent background
+        job; its completion is the agent's renewal alarm. Default lead = max(15, N/4) min:
+        the old fixed 5 min sat BELOW realized agent notice->command latency, so renewals
+        landed after the worker retired (dark phase lost). Renew AT the tick with
+        'start --minutes N' (NO --dark); a renewal that lands after the retire CANNOT extend.
   selftest --state-dir <tmp>   isolated end-to-end self-check (synthetic input is used in
         tests ONLY); never arm/stop the real instance from it.
 THE TOOL: published FRAMEWORK-DEPENDENT at <source-dir>\\bin\\awake.exe (~200 KB; needs the
@@ -414,6 +466,10 @@ installed runtime copy to avoid locking the temp build.)
             Keeper.Log(o, "[cli] stale control file cleared (previous worker died - protection WAS gone)");
             Console.WriteLine("Cleared stale control file (previous worker died - that is the 'protection is GONE' alarm).");
         }
+        // Fresh-arm path: was there a JUST-retired window? Then this command is a renewal that
+        // lost the race with the retire - it must never read as a silent extend (fix #2).
+        string? missed = ConsumeRenewalMissNotice(o);
+        if (missed != null) Console.WriteLine(missed);
         Keeper.KillRenewTimer(o); // a fresh cycle replaces any pending renewal tick
 
         // The worker must NOT run from a 'dotnet run' temp build (a running image locks its
@@ -457,7 +513,9 @@ installed runtime copy to avoid locking the temp build.)
                     Console.WriteLine($"Overlay: pixel black NOW (OLED: zero light; brightness/sensor untouched), " +
                                       $"human input wakes, re-blanks after {c.IdleSeconds} s human idle.");
                 string rt = Environment.ProcessPath ?? "awake.exe";
-                Console.WriteLine($"Renewal loop: start as a background job NOW: \"{rt}\" renew-wait --minutes {o.Minutes} ; " +
+                int tickLead = Math.Min(Opts.EffectiveLead(o.Minutes, 0), o.Minutes - 1);   // tiny windows retire before the full lead
+                Console.WriteLine($"Renewal loop: start as a background job NOW: \"{rt}\" renew-wait --minutes {o.Minutes} " +
+                                  $"(ticks ~{tickLead} min before expiry - the renewal is DUE AT THE TICK, not when your turn gets to it); " +
                                   "when it fires: still working => re-run 'start --minutes " + o.Minutes + "' WITHOUT --dark; finished => 'stop'. " +
                                   "NEVER re-run 'start --dark' as a renewal (it turns the overlay ON while you may be at the machine).");
                 return 0;
@@ -465,6 +523,31 @@ installed runtime copy to avoid locking the temp build.)
         }
         Console.Error.WriteLine("worker did not claim the control file within 15 s - check awake.log");
         return 1;
+    }
+
+    // Renewal-miss detection (TASK-renewal-race, fix #2): the worker leaves retired.json ONLY when
+    // its window ENDS. A fresh start finding a trail younger than ~2 min IS the late renewal: it
+    // extended nothing, and if the dead window was DARK the operator's dark-room posture is gone.
+    // Announce it loudly and every time - the silent lit downgrade was the bug. This code NEVER
+    // darkens anything itself: re-dark stays the deliberate, human-visible stop + start --dark.
+    public static string? ConsumeRenewalMissNotice(Opts o)
+    {
+        var t = Keeper.LoadRetired(o);
+        if (t == null) return null;
+        Keeper.TryDelete(Keeper.RetiredPath(o));
+        if (!DateTimeOffset.TryParse(t.RetiredAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out var at)) return null;
+        double age = Math.Max(0, (DateTimeOffset.Now - at).TotalSeconds);
+        if (age > 120) return null;   // an older expiry is history, not a lost race: consume silently
+        Keeper.Log(o, $"[cli] RENEWAL MISSED: window expired {age:n0} s ago (retired mode={t.Mode}, until={t.Until}); this start = fresh {(o.Dark ? "DARK" : "LIT")} arm, NOT an extend");
+        if (o.Dark)
+            return $"*** RENEWAL MISSED: WINDOW HAD EXPIRED {age:n0} s ago (worker retired in mode {t.Mode}). This start passes --dark, so it " +
+                   "DELIBERATELY re-arms a NEW dark cycle - it is NOT an extend. Report the late renewal to the operator.";
+        if (t.Mode == "dark")
+            return $"*** RENEWAL MISSED: WINDOW HAD EXPIRED (dark phase lost) - re-armed LIT. The live dark worker retired {age:n0} s ago, so this " +
+                   "start could not extend it and the dark-room posture the operator asked for is GONE. Report this - never assume an extend. " +
+                   $"Re-dark only as a deliberate, human-visible step: stop + start --minutes {o.Minutes} --dark.";
+        return $"*** RENEWAL MISSED: WINDOW HAD EXPIRED {age:n0} s ago (retired LIT keeper). This start is a FRESH arm, not an extend - renewals " +
+               "must land while the worker is alive: run 'start' at the renew-wait tick, not later.";
     }
 
     // Spawn the worker OUTSIDE the caller's process tree (2026-11-18 forensics: agent
@@ -603,7 +686,8 @@ installed runtime copy to avoid locking the temp build.)
 
     public static int RenewWait(Opts o)
     {
-        int span = Math.Max(1, o.Minutes - 5);
+        int lead = Opts.EffectiveLead(o.Minutes, o.Lead);
+        int span = Math.Max(1, o.Minutes - lead);
         var box = new KeeperState { Pid = Environment.ProcessId, Minutes = o.Minutes, UpdatedAt = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture) };
         Directory.CreateDirectory(o.StateDir);
         Keeper.WriteAtomic(Keeper.BoxPath(o), JsonSerializer.Serialize(box, Keeper.J));
@@ -621,7 +705,7 @@ installed runtime copy to avoid locking the temp build.)
             }
             catch { }
         }
-        Console.WriteLine($"renewal tick: the armed window expires in ~5 min - still working => 'start --minutes {o.Minutes}' (NO --dark); finished => 'stop'.");
+        Console.WriteLine($"renewal tick: the armed window expires in ~{o.Minutes - span} min - DUE NOW, at this TICK: still working => 'start --minutes {o.Minutes}' (NO --dark) + respawn this timer; finished => 'stop'. A renewal that lands after the retire CANNOT extend - it re-arms fresh and a dark phase is lost.");
         return 0;
     }
 }
@@ -782,7 +866,7 @@ internal static class Worker
         {
             try { return DateTimeOffset.Parse(st.Until!, CultureInfo.InvariantCulture).ToString("HH:mm"); } catch { return "?"; }
         }
-        void Cleanup(string why)
+        void Cleanup(string why, bool retiredWindow = false)
         {
             if (shutting) return;
             shutting = true;
@@ -798,7 +882,19 @@ internal static class Worker
             }
             catch { }
             Keeper.TryDelete(Keeper.StatusPath(o));
-            Keeper.Log(o, $"EXIT: {why} (cursor + display request released, control file removed)");
+            // A window that ENDED leaves a short-lived trail so a late renewal 'start' can prove
+            // it lost the race (Cli.ConsumeRenewalMissNotice). Deliberate stops leave nothing:
+            // a stop is a decision, not a missed renewal.
+            if (retiredWindow)
+                Keeper.SaveRetired(o, new RetiredTrail
+                {
+                    Pid = Environment.ProcessId,
+                    Mode = st.Mode,
+                    Minutes = st.Minutes,
+                    Until = st.Until,
+                    RetiredAt = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
+                });
+            Keeper.Log(o, $"EXIT: {why} (cursor + display request released, control file removed{(retiredWindow ? ", expired-window trail written" : "")})");
             Keeper.Flush();
             ctx.ExitThread();
         }
@@ -892,7 +988,7 @@ internal static class Worker
                 if (!string.IsNullOrEmpty(st.Until) &&
                     DateTimeOffset.Now >= DateTimeOffset.Parse(st.Until, CultureInfo.InvariantCulture))
                 {
-                    Cleanup("retired (window ended)");
+                    Cleanup("retired (window ended)", retiredWindow: true);
                     return;
                 }
             }
@@ -929,7 +1025,7 @@ internal static class Worker
         // bootstrap: touch the handle (keeper NEVER shows the form); claim after wiring.
         var _handle = f.Handle;
         if (!Keeper.Save(o, st)) { Keeper.Log(o, "RUN aborted: could not claim the control file (busy)"); Keeper.Flush(); return 1; }
-        Keeper.Log(o, $"START cs v7: {(o.Dark ? "pixel dark + " : "keeper, ")}display-on request {(holding ? "HELD" : "NOT held (battery)")} " +
+        Keeper.Log(o, $"START cs v7.1: {(o.Dark ? "pixel dark + " : "keeper, ")}display-on request {(holding ? "HELD" : "NOT held (battery)")} " +
                       $"(GetLastInputInfo human clock, visibility-as-phase, bg mailbox)");
 
         var mboxThread = new Thread(() =>
@@ -1220,6 +1316,7 @@ internal static class SelfTest
         string logTxt = Keeper.TryReadAllText(Keeper.LogPath(o), out var lt) == Keeper.ReadResult.Ok ? lt! : "";
         Check($"stop: EXIT logged by pid {pid3}", logTxt.Contains($"[pid {pid3}] EXIT"));
         Check("stop: keeper process gone", !Running(pid3));
+        Check("stop: NO expired-window trail (a deliberate stop is not a missed renewal)", !File.Exists(Keeper.RetiredPath(o)));
 
         // --- 6) ES state cleared: the request lives on the worker's thread, so process death
         // releases it (Win32 contract, asserted above). Ground truth via elevated
@@ -1244,6 +1341,44 @@ internal static class SelfTest
         for (int i = 0; i < 25; i++) { if (OverlayVisible(pid4)) { everVisible = true; break; } Thread.Sleep(1000); }
         Check("keeper: overlay NEVER visible over 25 s", !everVisible);
         StopWorker(o);
+
+        // --- 8) window RETIRE writes the expired-window trail (renewal-miss detection input) ---
+        int pid5 = RunWorker(o, dark: false, idle: idleSec);
+        var c5 = Keeper.Load(o);
+        if (c5 != null)   // push the window to end in ~2 s: exactly what a CLI extend does, inverted
+        {
+            c5.Until = DateTimeOffset.Now.AddSeconds(2).ToString("o", CultureInfo.InvariantCulture);
+            c5.Seq++;
+            Keeper.Save(o, c5);
+        }
+        Check("retire: worker exits when its window ends (control file removed)", Poll(() => Keeper.Load(o) == null, 15000));
+        try { Process.GetProcessById(pid5).WaitForExit(5000); } catch { }
+        Check("retire: expired-window trail written with pid + mode",
+              Poll(() => { var tr = Keeper.LoadRetired(o); return tr != null && tr.Pid == pid5 && tr.Mode == "keeper"; }, 3000));
+        string log8 = Keeper.TryReadAllText(Keeper.LogPath(o), out var l8) == Keeper.ReadResult.Ok ? l8! : "";
+        Check("retire: 'EXIT: retired (window ended)' logged", log8.Contains($"[pid {pid5}] EXIT: retired"));
+
+        // --- 9) renewal-miss notices + lead math (TASK-renewal-race acceptance) ---
+        o.Minutes = 90;   // the notice embeds the fresh start's window into the re-dark command
+        void WriteTrail(string mode, double ageSeconds) => Keeper.SaveRetired(o, new RetiredTrail
+        {
+            Pid = 1, Mode = mode, Minutes = 90,
+            RetiredAt = DateTimeOffset.Now.AddSeconds(-ageSeconds).ToString("o", CultureInfo.InvariantCulture),
+        });
+        WriteTrail("dark", 40);
+        string? notice = Cli.ConsumeRenewalMissNotice(o);
+        Check("missed renewal: fresh DARK trail => loud WINDOW HAD EXPIRED + dark-phase-lost notice",
+              notice != null && notice.Contains("WINDOW HAD EXPIRED") && notice.Contains("dark phase lost") && notice.Contains("start --minutes 90 --dark"),
+              notice == null ? "NO notice at all" : notice[..Math.Min(80, notice.Length)]);
+        Check("missed renewal: notice consumed the trail", !File.Exists(Keeper.RetiredPath(o)));
+        WriteTrail("dark", 5 * 60);
+        Check("missed renewal: old trail is history, not a lost race => no notice (still consumed)",
+              Cli.ConsumeRenewalMissNotice(o) == null && !File.Exists(Keeper.RetiredPath(o)));
+        Check("missed renewal: no trail => no notice", Cli.ConsumeRenewalMissNotice(o) == null);
+        Check("renew lead: 90 min -> 22 (window/4)", Opts.EffectiveLead(90, 0) == 22);
+        Check("renew lead: 240 min -> 60 (window/4)", Opts.EffectiveLead(240, 0) == 60);
+        Check("renew lead: 40 min -> 15 (floor fits an agent turn)", Opts.EffectiveLead(40, 0) == 15);
+        Check("renew lead: --lead overrides the default", Opts.EffectiveLead(240, 8) == 8);
 
         Console.WriteLine(failures == 0 ? "SELFTEST: ALL PASS" : $"SELFTEST: {failures} FAILURE(S)");
         Keeper.Flush();

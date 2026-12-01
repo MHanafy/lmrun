@@ -51,8 +51,10 @@ $dk = "<skill-dir>\app\bin\awake.exe"   # e.g. C:\src\lmrun\skills\awake\app\bin
 & $dk status [--json]             # RUNNING + hold state + overlay phase + human idle + retire time
 & $dk start --minutes 90          # RENEWAL while live = EXTEND (NEVER pass --dark as a renewal)
 & $dk stop                        # cooperative stop via mailbox (force after 5 s); also kills the renewal timer
-& $dk renew-wait --minutes 90     # renewal alarm: sleeps (window-5 min) then exits - run AS an agent background job
+& $dk renew-wait --minutes 90     # renewal alarm: fires with max(15 min, window/4) left - run AS an agent background job
 # options: --idle <s> (human idle before re-dark, default 180, min 15), --state-dir <path> (isolated instance),
+#          --lead <min> (renew-wait only: minutes of notice before expiry; default max(15, window/4) - the old 5 min
+#          proved BELOW realized agent notice->command latency, so renewals landed after the worker retired),
 #          --no-tray (suppress the tray icon: live status tooltip + "Hide black screen (keep armed)" + Open log + "Stop awake").
 #          --heartbeat is REMOVED (v7): passing it is a hard error.
 # rebuild after source changes:
@@ -63,12 +65,17 @@ $dk = "<skill-dir>\app\bin\awake.exe"   # e.g. C:\src\lmrun\skills\awake\app\bin
 
 Mailbox semantics (files in `%LOCALAPPDATA%\Awake\`: `keeper.json` control
 file, `status.json` worker mirror, `awake.log` journal, `renewtimer.json` timer
-box): `start` creates the control file or EXTENDS a live worker (single
+box, `retired.json` expired-window trail): `start` creates the control file or
+EXTENDS a live worker (single
 instance via named mutex; an extend never re-blanks the screen); `stop` writes
 `intent:"stop"` and the worker exits cleanly within ~1 s (`EXIT` logged, files
 removed, request released); control file present + pid dead = **"protection is
 GONE" alarm** (the next `start` clears it - check `status` at task checkpoints
-on long runs). The worker is spawned **out-of-tree via WMI** so agent-shell
+on long runs). A worker whose WINDOW ends leaves `retired.json`; a `start` that
+finds it younger than ~2 min prints `*** RENEWAL MISSED: WINDOW HAD EXPIRED` -
+that command is a late renewal turned fresh arm, NOT an extend; if the retired
+window was dark the DARK PHASE IS LOST and only the operator re-darks
+(`stop` + `start --dark`), so report it. The worker is spawned **out-of-tree via WMI** so agent-shell
 process-tree reaping cannot kill it. The tray's "Hide black screen (keep
 armed)" dismisses the overlay for good this run (worker demotes to keeper,
 never re-blanks) while the request stays armed - re-arm dark via stop +
@@ -93,6 +100,19 @@ Only the agent renews, so a dead or idle agent degrades to the plain timed
 backstop: the un-renewed window expires and the box sleeps. `stop` always kills
 the timer box - a release must never leave a renewal timer behind.
 
+**Timing doctrine (realized incidents, 2026-12-01):** renewal is due when
+`renew-wait` TICKS, not when the current agent turn gets to it - run the
+renewal `start` the moment the tick lands. Size timed windows so one full
+agent turn fits inside the lead; prefer larger windows over frequent
+renewals. The lead (default max(15 min, window/4)) exists because realized
+notice->command latency hit ~6 min and a 5-min lead lost the race twice:
+the worker logged `EXIT: retired` seconds before the renewal `start`
+arrived. If the window expired anyway the renewal `start` prints
+`*** RENEWAL MISSED: WINDOW HAD EXPIRED (dark phase lost)` - report that
+to the operator verbatim; recovering the dark posture is theirs alone via
+the deliberate `stop` + `start --minutes N --dark` (never an automatic
+`--dark`).
+
 ## Rules
 
 - **Arm/stop protocol**: at the START of a task that needs it, arm the standard
@@ -100,9 +120,13 @@ the timer box - a release must never leave a renewal timer behind.
   as a background job. Dark is armed by default (the overlay only blanks after
   3 min of no human input, so watching progress is unaffected); skipped only
   if the user opts out. No UAC prompt on this default path. Honor every timer
-  notification while armed: still working => renew (`start --minutes <same N>`,
-  NO `--dark`) and respawn the timer; finished => `stop`; status says OFF =>
-  stand down and report, never renew. Stop as the FINAL action before ending
+  notification while armed - the renewal is due AT the tick, not later in the
+  turn: still working => renew (`start --minutes <same N>`, NO `--dark`) and
+  respawn the timer; finished => `stop`; status says OFF => stand down and
+  report, never renew. If a renewal `start` reports `RENEWAL MISSED - WINDOW
+  HAD EXPIRED`, tell the user: the extend became a fresh arm and the dark
+  phase (if any) is lost; re-darking is the operator's deliberate step
+  (`stop` + `start --dark`), never automatic. Stop as the FINAL action before ending
   the turn. The build/validate/test step IS part of the task: release only
   after it finishes. If work resumes after a release, re-arm first (full
   standard setup, timer included).

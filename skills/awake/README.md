@@ -38,15 +38,22 @@ $dk = "<skill-dir>\app\bin\awake.exe"
 & $dk status                       # RUNNING + hold: ACTIVE = protected
 & $dk start --minutes 90           # renewal of a live worker = extend (never re-blanks)
 & $dk stop                         # cooperative stop (worker exits itself, ~1 s)
-& $dk renew-wait --minutes 90      # renewal alarm - run as an agent background job
+& $dk renew-wait --minutes 90      # renewal alarm: fires with max(15 min, window/4) left
+                                   # (override: --lead <min>) - run as an agent background job
 # options: --idle <s> (re-dark delay, default 180) --state-dir <path> (isolated instance)
+#          --lead <min> (renew-wait notice lead; 5 min proved below realized agent latency)
 # --heartbeat is removed (v7) and hard-errors if passed.
 ```
 
 CLI and worker talk through a small mailbox in `%LOCALAPPDATA%\Awake\`
-(`keeper.json` control file, `status.json` worker mirror, `awake.log` journal):
+(`keeper.json` control file, `status.json` worker mirror, `awake.log` journal,
+`renewtimer.json` timer box, `retired.json` expired-window trail):
 `stop` only flips an intent flag and the worker retires itself cleanly; the
-force-kill is a backstop.
+force-kill is a backstop. A worker whose window expires leaves `retired.json`;
+a `start` finding that trail younger than ~2 minutes announces
+`RENEWAL MISSED - WINDOW HAD EXPIRED` (the renewal lost the race with the
+retire — for a dark window the dark phase is gone) instead of silently
+re-arming lit.
 
 ## Build & test
 
