@@ -16,9 +16,13 @@ The protection (since v7, 2026-11-27): the `awake` worker holds
 on its UI thread for its whole process lifetime. Measured on this machine: the
 request is accepted AND honoured (60 s AC blank timeout, 10 min no input: no
 blank, zero Kernel-Power standby events), so the display never blanks, Modern
-Standby never engages, and the driver never throttles. No input injection of
-any kind anymore - the old F15 keepalive was built on a misread err 87 (a wrong
-flag constant) and is gone. Process death releases the request automatically;
+Standby never engages, and the driver never throttles. The old F15 *keepalive*
+is gone (it was built on a misread err 87 - a wrong flag constant); the ONE
+injection that remains (v7.2) is the **release pulse**: at every display-on
+release (worker exit/retire, battery release, CLI forced stop) one F15 down+up
+resets the session idle clock, because after a long no-input armed run the OEM
+OLED screensaver engaged on the spot the instant protection ended and kept the
+display lit. Process death releases the request automatically;
 nothing persists after a clean stop.
 
 **Proof of protection** = `status` says RUNNING **and** `hold: ACTIVE`.

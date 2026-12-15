@@ -7,7 +7,11 @@
 // awake.cs - single-file keep-awake + zero-light dark overlay (v7: display-on request;
 //   v7.1 renewal-race fix: renew-wait lead = max(15 min, window/4) (override --lead), and a
 //   start that lands after the worker retired announces 'RENEWAL MISSED - WINDOW HAD
-//   EXPIRED' instead of silently re-arming LIT (re-dark stays a deliberate human step).
+//   EXPIRED' instead of silently re-arming LIT (re-dark stays a deliberate human step);
+//   v7.2 release pulse: a one-shot F15 down+up injected at EVERY display-on release resets
+//   the session idle clock - after hours of zero human input the OEM OLED screensaver
+//   (AsusOLEDShifter class) engaged INSTANTLY the moment protection ended and kept the
+//   display lit. This is the only product-path injection; it is NOT a keepalive.)
 //   run: awake.exe <verb> [options]   verbs: start stop status renew-wait selftest help
 //   ('run' is the internal detached worker)
 //
@@ -410,6 +414,8 @@ awake - keep-awake (display-on request) + zero-light dark overlay (files: %LOCAL
         renewal landed after the retire, so this is a FRESH arm; a retired DARK window means
         the dark phase is LOST and re-darking stays deliberate: stop + start --minutes N --dark.
   stop  cooperative stop: flips the mailbox; the worker exits itself (force-kill after 5 s).
+        On release the worker injects ONE F15 keypress (release pulse): the idle clock resets,
+        so the OEM OLED screensaver does not engage on the spot after a long no-input run.
         The worker shows a tray icon (status tooltip + Hide + Open log + Stop) while
         running; --no-tray hides it. 'Hide black screen (keep armed)' dismisses the overlay
         for good this run (the worker demotes to keeper, never re-blanks again).
@@ -632,7 +638,9 @@ installed runtime copy to avoid locking the temp build.)
         try { var p = Process.GetProcessById(st.Pid); p.Kill(true); p.WaitForExit(3000); } catch { }
         Keeper.TryDelete(Keeper.StatePath(o));
         Keeper.TryDelete(Keeper.StatusPath(o));
-        Keeper.Log(o, $"[cli] FORCED stop pid={st.Pid} (mailbox not acknowledged within 5 s)");
+        // A force-killed worker never reaches its Cleanup release pulse - do it here.
+        uint pulseN = Native.ReleasePulse();
+        Keeper.Log(o, $"[cli] FORCED stop pid={st.Pid} (mailbox not acknowledged within 5 s; RELEASE-pulse {(pulseN == 2 ? "injected" : "FAILED")})");
         Console.WriteLine("Stopped FORCED (worker did not acknowledge the mailbox within 5 s)." +
                           (timerKilled ? " Pending renewal timer terminated." : ""));
         return 0;
@@ -743,10 +751,12 @@ internal static class Native
     }
     public static double GllIdleSeconds() => unchecked((uint)(Environment.TickCount64 - GllRaw())) / 1000.0;
 
-    // TEST-ONLY synthetic input (selftest): the product worker never injects anything.
-    // The union must carry MOUSEINPUT (32 B) - x64 sizeof(INPUT) is 40 or SendInput err 87.
+    // Synthetic input. The ONLY product-path injection is ReleasePulse below (one-shot, at
+    // request release); selftest additionally moves the mouse. The union must carry both
+    // MOUSEINPUT (32 B) and KEYBDINPUT (28 B) - x64 sizeof(INPUT) is 40 or SendInput err 87.
     [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
-    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     public static void TestMoveMouse()
@@ -754,6 +764,22 @@ internal static class Native
         var a = new INPUT[1];
         a[0].type = 0 /*INPUT_MOUSE*/; a[0].u.mi.dx = 6; a[0].u.mi.dy = 4; a[0].u.mi.dwFlags = 0x00000001 /*MOUSEEVENTF_MOVE*/;
         SendInput(1, a, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    // RELEASE pulse (v7.2, operator request 2026-12-15): one F15 down+up at the moment the
+    // display-on request goes away. A long armed run leaves the session idle clock huge, so
+    // the instant protection ends the OEM OLED screensaver engages and keeps the display lit;
+    // one injected keypress resets the idle clock so post-release behaves like normal use
+    // (full idle timeout elapses first). F15: on no keyboard, toggles nothing, moves no
+    // cursor (Scroll Lock would toggle state; a mouse move would jump the pointer).
+    // Returns the number of events injected (2 = ok). NEVER call this periodically - the
+    // periodic-keepalive design is dead (see file header); protection is the ES request.
+    public static uint ReleasePulse()
+    {
+        var a = new INPUT[2];
+        a[0].type = 1 /*INPUT_KEYBOARD*/; a[0].u.ki.wVk = 0x7E /*VK_F15*/;
+        a[1].type = 1; a[1].u.ki.wVk = 0x7E; a[1].u.ki.dwFlags = 0x0002 /*KEYEVENTF_KEYUP*/;
+        return SendInput(2, a, Marshal.SizeOf(typeof(INPUT)));
     }
 }
 
@@ -831,8 +857,17 @@ internal static class Worker
         void ReleaseRequest(string why)
         {
             Native.Es.Clear();
+            ReleasePulseLogged(why);
             holding = false;
             Keeper.Log(o, $"HOLD {why}: request RELEASED - {(IsOnAc() ? "on AC" : "ON BATTERY: idle will blank + suspend, background work at risk")}");
+        }
+        // v7.2: after ANY release, reset the session idle clock with one F15 so the OEM OLED
+        // screensaver cannot engage on the spot from a multi-hour no-input backlog.
+        void ReleasePulseLogged(string why)
+        {
+            uint n = Native.ReleasePulse();
+            Keeper.Log(o, n == 2 ? $"RELEASE-pulse ({why}): F15 injected - idle clock reset (OEM OLED screensaver waits a full idle cycle)"
+                                 : $"ALARM: RELEASE-pulse ({why}) FAILED - the OEM OLED screensaver may engage immediately");
         }
         static bool IsOnAc() => SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;   // System.Windows.Forms enum
         if (IsOnAc()) TakeRequest("armed (AC)");
@@ -875,6 +910,7 @@ internal static class Worker
             try { tray?.Dispose(); } catch { } tray = null;
             EnterLit("shutdown");
             Native.Es.Clear();
+            ReleasePulseLogged("worker exit");   // v7.2: fresh idle clock at release (see Native.ReleasePulse)
             try
             {
                 var c = Keeper.Load(o);
@@ -1025,8 +1061,8 @@ internal static class Worker
         // bootstrap: touch the handle (keeper NEVER shows the form); claim after wiring.
         var _handle = f.Handle;
         if (!Keeper.Save(o, st)) { Keeper.Log(o, "RUN aborted: could not claim the control file (busy)"); Keeper.Flush(); return 1; }
-        Keeper.Log(o, $"START cs v7.1: {(o.Dark ? "pixel dark + " : "keeper, ")}display-on request {(holding ? "HELD" : "NOT held (battery)")} " +
-                      $"(GetLastInputInfo human clock, visibility-as-phase, bg mailbox)");
+        Keeper.Log(o, $"START cs v7.2: {(o.Dark ? "pixel dark + " : "keeper, ")}display-on request {(holding ? "HELD" : "NOT held (battery)")} " +
+                      $"(GetLastInputInfo human clock, visibility-as-phase, bg mailbox, release pulse)");
 
         var mboxThread = new Thread(() =>
         {
@@ -1191,8 +1227,9 @@ sealed class TrayUi : IDisposable
 
 // ==== SelfTest ====
 // Isolated end-to-end check: awake selftest --state-dir <tmp>. Synthetic input (SendInput)
-// is used HERE ONLY - the product path never injects. Runs its OWN worker children in the
-// given state dir; never touches the real %LOCALAPPDATA%\Awake instance.
+// here drives the overlay directly; the only product-path injection is the one-shot release
+// pulse (v7.2), which the stop/retire checks below assert is journaled. Runs its OWN worker
+// children in the given state dir; never touches the real %LOCALAPPDATA%\Awake instance.
 internal static class SelfTest
 {
     static int failures;
@@ -1315,6 +1352,7 @@ internal static class SelfTest
         Check("stop: status mirror removed", !File.Exists(Keeper.StatusPath(o)));
         string logTxt = Keeper.TryReadAllText(Keeper.LogPath(o), out var lt) == Keeper.ReadResult.Ok ? lt! : "";
         Check($"stop: EXIT logged by pid {pid3}", logTxt.Contains($"[pid {pid3}] EXIT"));
+        Check($"stop: RELEASE-pulse logged by pid {pid3}", logTxt.Contains($"[pid {pid3}] RELEASE-pulse (worker exit)"));
         Check("stop: keeper process gone", !Running(pid3));
         Check("stop: NO expired-window trail (a deliberate stop is not a missed renewal)", !File.Exists(Keeper.RetiredPath(o)));
 
@@ -1357,6 +1395,7 @@ internal static class SelfTest
               Poll(() => { var tr = Keeper.LoadRetired(o); return tr != null && tr.Pid == pid5 && tr.Mode == "keeper"; }, 3000));
         string log8 = Keeper.TryReadAllText(Keeper.LogPath(o), out var l8) == Keeper.ReadResult.Ok ? l8! : "";
         Check("retire: 'EXIT: retired (window ended)' logged", log8.Contains($"[pid {pid5}] EXIT: retired"));
+        Check("retire: RELEASE-pulse logged (a retired window releases too)", log8.Contains($"[pid {pid5}] RELEASE-pulse (worker exit)"));
 
         // --- 9) renewal-miss notices + lead math (TASK-renewal-race acceptance) ---
         o.Minutes = 90;   // the notice embeds the fresh start's window into the re-dark command

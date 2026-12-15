@@ -17,11 +17,15 @@ Standby never engages, and the AMD screen-off throttle never applies. Process de
 releases the request; nothing persists after a clean stop. The request is held on AC
 only (releases on battery, re-takes on AC — a laptop must never stay awake in a bag).
 
-The pre-v7 design injected a no-op F15 keypress instead; it existed only because the
-original PowerShell code used wrong ES flag constants (`0x4` = the unsupported
-`ES_USER_PRESENT` fails with err 87, which was misread as "display requests are
-rejected here"). All of that machinery — injection, low-level hooks, event tagging —
-is gone; `GetLastInputInfo` is now a pure human clock.
+The pre-v7 design injected a no-op F15 keypress *continuously* as the keepalive;
+it existed only because the original PowerShell code used wrong ES flag
+constants (`0x4` = the unsupported `ES_USER_PRESENT` fails with err 87, which
+was misread as "display requests are rejected here"). That machinery — periodic
+injection, low-level hooks, event tagging — is gone; `GetLastInputInfo` is a
+pure human clock. The one survivor (v7.2) is the **release pulse**: a single
+F15 down+up injected exactly when the display-on request is released, so the
+OEM OLED screensaver doesn't engage instantly after a hours-long no-input run
+(and then keep the display lit). It is one-shot at release, never a keepalive.
 
 Optionally (`--dark`) the worker also shows a pure-black topmost overlay: on the
 verified OLED panel, black pixels emit zero light, so the screen is physically dark
