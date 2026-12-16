@@ -80,7 +80,11 @@ finds it younger than ~2 min prints `*** RENEWAL MISSED: WINDOW HAD EXPIRED` -
 that command is a late renewal turned fresh arm, NOT an extend; if the retired
 window was dark the DARK PHASE IS LOST and only the operator re-darks
 (`stop` + `start --dark`), so report it. The worker is spawned **out-of-tree via WMI** so agent-shell
-process-tree reaping cannot kill it. The tray's "Hide black screen (keep
+process-tree reaping cannot kill it. **Orphan-sweep pitfall** (realized 2026-12-16): a sweep for stale
+`renew-wait` processes via `CommandLine -match` also matches the sweeper and its wrapper shell - the pattern
+literally lives in the sweep script text - so the sweep kills its own host mid-run; always exclude the
+current process (`ProcessId -ne $PID`) and prefer Name-matching `awake.exe` over bare shells.
+The tray's "Hide black screen (keep
 armed)" dismisses the overlay for good this run (worker demotes to keeper,
 never re-blanks) while the request stays armed - re-arm dark via stop +
 `start --dark`.
