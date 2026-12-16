@@ -28,6 +28,11 @@ Averages are token-weighted, not a mean of per-request numbers:
   token counts and *_tps fields the engine reports (prefill counts only tokens that
   were really computed, i.e. prompt_tokens - cached_tokens).
 
+With the engine running >1 session those per-request seconds overlap, so lmrun also
+reconstructs each request's decode window from its completion line and reports the
+aggregate: tokens / union of decode windows ("generate all" on the dashboard, "GEN
+AGG" in --report), plus the average number of requests decoding together.
+
 Engines that do not emit `timestamp [LEVEL] [tag] key=value` records can set
 "log": {"style": "plain"} in lmrun.json: everything is passed through and only the
 wall clock is tracked.
@@ -49,7 +54,7 @@ import threading
 import time
 import unicodedata
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 APP = "lmrun"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -411,6 +416,26 @@ def num(fields: dict, key: str, cast=float, default=None):
 # ---------------------------------------------------------------------------- stats
 
 
+def add_span(spans: list, start: float, end: float) -> None:
+    """Insert [start,end) into a sorted list of disjoint intervals, merging overlaps.
+
+    Spans mark when requests were actually decoding, so overlapping concurrent
+    sessions count once: tokens / union-span seconds is the engine's aggregate
+    throughput, which the per-request averages hide when --sessions > 1.
+    """
+    if not end > start:
+        return
+    i = 0
+    while i < len(spans) and spans[i][1] < start:
+        i += 1
+    j = i
+    while j < len(spans) and spans[j][0] <= end:
+        start = min(start, spans[j][0])
+        end = max(end, spans[j][1])
+        j += 1
+    spans[i:j] = [(start, end)]
+
+
 class Stats:
     def __init__(self, started: float, context=None, model="", engine="", version="",
                  profile="", family="", engine_meta=None):
@@ -433,6 +458,7 @@ class Stats:
         self.prefill_seconds = 0.0
         self.gen_tokens = 0
         self.gen_seconds = 0.0
+        self.gen_spans: list[tuple[float, float]] = []
         self.cached_tokens = 0
         self.prompt_tokens = 0
         self.duration_seconds = 0.0
@@ -471,6 +497,12 @@ class Stats:
             self.prefill_seconds += prefill_tok / prefill_tps
         if gen_tok > 0 and decode_tps > 0:
             self.gen_seconds += gen_tok / decode_tps
+        if when is not None:
+            # the completion line stamps the request's end; its decode ran for
+            # gen_seconds right before that, so the window lands on the wall clock
+            end = when.timestamp()
+            decode_s = gen_tok / decode_tps if decode_tps > 0 else 0.0
+            add_span(self.gen_spans, end - decode_s, end)
 
         self.cached_tokens += num(f, "cached_tokens", int, 0) or 0
         self.prompt_tokens += num(f, "prompt_tokens", int, 0) or 0
@@ -527,6 +559,27 @@ class Stats:
     def avg_gen_tps(self):
         return self.gen_tokens / self.gen_seconds if self.gen_seconds > 0 else None
 
+    @staticmethod
+    def _span_seconds(spans) -> float:
+        return sum(end - start for start, end in spans)
+
+    @property
+    def gen_wall_seconds(self) -> float:
+        """Decoding wall clock: every second at least one request decoded (never double-counted)."""
+        return self._span_seconds(self.gen_spans)
+
+    @property
+    def wall_gen_tps(self):
+        """Aggregate generation throughput across concurrent sessions."""
+        wall = self.gen_wall_seconds
+        return self.gen_tokens / wall if wall > 0 else None
+
+    @property
+    def gen_width(self):
+        """Average number of requests decoding together (sum of decode seconds / wall)."""
+        wall = self.gen_wall_seconds
+        return self.gen_seconds / wall if wall > 0 else None
+
     @property
     def uptime(self) -> float:
         return max(0.0, time.monotonic() - self.started)
@@ -579,6 +632,9 @@ class Stats:
             "generated_tokens": self.gen_tokens,
             "gen_seconds": round(self.gen_seconds, 3),
             "avg_gen_tps": round(self.avg_gen_tps, 2) if self.avg_gen_tps else None,
+            "gen_wall_seconds": round(self.gen_wall_seconds, 3) if self.gen_wall_seconds else None,
+            "wall_gen_tps": round(self.wall_gen_tps, 2) if self.wall_gen_tps else None,
+            "avg_decode_width": round(self.gen_width, 2) if self.gen_width else None,
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,
             "cache_hit_pct": round(self.cache_hit_pct, 2) if self.cache_hit_pct is not None else None,
@@ -778,6 +834,9 @@ def render_header(st: Stats, cols: int) -> list[str]:
         seg1.append(f"{label('restarts')} {C.YELLOW}{C.BOLD}{st.restarts}{C.RESET}")
     seg1.append(f"{label('prefill')} {tps(st.avg_prefill_tps, 300, 120)}{label(' avg')}")
     seg1.append(f"{label('generate')} {tps(st.avg_gen_tps, 45, 25)}{label(' avg')}")
+    if st.gen_width and st.gen_width > 1.05:
+        seg1.append(f"{label('generate all')} {tps(st.wall_gen_tps, 90, 50)}"
+                    f"{label(f' {st.gen_width:.1f}\u00d7')}")
     seg1.append(f"{label('tok')} {human(st.prefill_tokens)} {label('calc')} "
                 f"{human(st.cached_tokens)} {label('cached')} "
                 f"{human(st.gen_tokens)} {label('gen')}")
@@ -864,7 +923,8 @@ def report(path: str) -> int:
         return 1
 
     groups = defaultdict(lambda: {"runs": 0, "requests": 0, "errors": 0, "prefill": 0,
-                                  "prefill_s": 0.0, "gen": 0, "gen_s": 0.0, "prompt": 0,
+                                  "prefill_s": 0.0, "gen": 0, "gen_s": 0.0,
+                                  "gen_wall_s": 0.0, "gen_wall_tok": 0, "prompt": 0,
                                   "cached": 0, "models": set(), "days": set()})
     for r in runs:
         key = (r.get("engine") or "?", r.get("version") or "?")
@@ -876,6 +936,9 @@ def report(path: str) -> int:
         g["prefill_s"] += r.get("prefill_seconds") or 0.0
         g["gen"] += r.get("generated_tokens") or 0
         g["gen_s"] += r.get("gen_seconds") or 0.0
+        if r.get("gen_wall_seconds"):  # records predating wall tracking are left out
+            g["gen_wall_s"] += r["gen_wall_seconds"]
+            g["gen_wall_tok"] += r.get("generated_tokens") or 0
         g["prompt"] += r.get("prompt_tokens") or 0
         g["cached"] += r.get("cached_tokens") or 0
         if r.get("model"):
@@ -883,16 +946,18 @@ def report(path: str) -> int:
         if r.get("ts"):
             g["days"].add(str(r["ts"])[:10])
 
-    cols = ("ENGINE", "VERSION", "RUNS", "REQS", "ERR", "PREFILL", "GENERATE", "CACHE",
-            "GEN TOK", "MODELS")
+    cols = ("ENGINE", "VERSION", "RUNS", "REQS", "ERR", "PREFILL", "GENERATE", "GEN AGG",
+            "CACHE", "GEN TOK", "MODELS")
     rows = []
     for (engine, version), g in sorted(groups.items()):
         pre = g["prefill"] / g["prefill_s"] if g["prefill_s"] else None
         gen = g["gen"] / g["gen_s"] if g["gen_s"] else None
+        gen_agg = g["gen_wall_tok"] / g["gen_wall_s"] if g["gen_wall_s"] else None
         cache = 100.0 * g["cached"] / g["prompt"] if g["prompt"] else None
         models = ",".join(sorted(g["models"])) or "-"
         rows.append((engine, version, str(g["runs"]), str(g["requests"]), str(g["errors"]),
                      f"{pre:.1f} t/s" if pre else "-", f"{gen:.1f} t/s" if gen else "-",
+                     f"{gen_agg:.1f} t/s" if gen_agg else "-",
                      pct(cache), human(g["gen"]), models))
     widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(cols)]
     days = {d for g in groups.values() for d in g["days"]}
@@ -942,6 +1007,10 @@ def print_plain_summary(st: Stats) -> str:
         f"  generate  {human(st.gen_tokens)} tokens in {secs(st.gen_seconds)}"
         f"  ->  avg {_f(st.avg_gen_tps)} t/s",
     ]
+    if st.gen_wall_seconds and st.gen_width and st.gen_width > 1.05:
+        lines.append(f"  generate all  {human(st.gen_tokens)} tokens in {secs(st.gen_wall_seconds)} "
+                     f"decoding wall  ->  aggregate {_f(st.wall_gen_tps)} t/s "
+                     f"({_f(st.gen_width, '.2f')} requests decoding together on average)")
     if st.prompt_tokens:
         lines.append(f"  cache     {pct(st.cache_hit_pct)} of {human(st.prompt_tokens)} prompt "
                      f"tokens came from the prefix cache")
@@ -1041,12 +1110,32 @@ def self_test(keep_tmp: bool = False) -> int:
 
     print(f"{C.BOLD}lmrun self-test{C.RESET}  {C.DIM}stand-in engine: {fake}{C.RESET}")
 
+    # aggregate throughput with parallel sessions (direct, so the expectations are exact):
+    # a decodes 240 tok @60 = 4 s -> [1,5], b decodes 160 tok @40 = 4 s -> [1,5],
+    # one shared 4 s window with 400 tokens = 100 t/s aggregate, width 8 s / 4 s = 2x
+    s = Stats(time.monotonic())
+    t0 = datetime(2026, 1, 1, 12, 0, 0)
+    s.add_completed({"request": "a", "generated_tokens": "240", "decode_tps": "60"},
+                    t0 + timedelta(seconds=5))
+    s.add_completed({"request": "b", "generated_tokens": "160", "decode_tps": "40"},
+                    t0 + timedelta(seconds=5))
+    check("parallel avg counts each request's seconds", s.avg_gen_tps == 50.0,
+          f"{s.avg_gen_tps}")
+    check("parallel aggregate counts overlap once", s.wall_gen_tps == 100.0,
+          f"{s.wall_gen_tps}")
+    check("parallel decode width", s.gen_width == 2.0, f"{s.gen_width}")
+    s.add_completed({"request": "c", "generated_tokens": "40", "decode_tps": "40"},
+                    t0 + timedelta(seconds=10))  # later, alone: wall [1,5]+[9,10] = 5 s
+    check("idle gaps excluded from the wall window", s.wall_gen_tps == 88.0,
+          f"{s.wall_gen_tps}")
+
     out, err, rc = run("--config", cfg_path, "--profile", "fake", "--size", "40x150", "--color")
     check("run exits cleanly", rc == 0, f"rc={rc} {err.strip()[:80]}")
     check("version read from --version", "fake 1.2.3" in out, "header should name engine+version")
     check("requests + errors counted", "3 requests (1 non-2xx)" in out)
     check("prefill avg = 600 tok / 1.5 s", "avg 400.0 t/s" in out)
     check("generation avg = 300 tok / 6.0 s", "avg 50.0 t/s" in out)
+    check("overlapping fake decodes report an aggregate", "decoding wall" in out)
     check("prefix-cache hit rate", "99.8%" in out, "300.3k of 300.9k prompt tokens")
     check("draft acceptance", "240/300" in out)
     check("routine [cache] INFO hidden from the pane", "[cache]" not in out)
@@ -1077,12 +1166,16 @@ def self_test(keep_tmp: bool = False) -> int:
               and r.get("errors") == 1)
         check("history averages", r.get("avg_prefill_tps") == 400.0
               and r.get("avg_gen_tps") == 50.0)
+        check("history wall aggregate", r.get("gen_wall_seconds")
+              and r.get("wall_gen_tps") and r.get("avg_decode_width"),
+              f"{r.get('wall_gen_tps')} t/s x{r.get('avg_decode_width')}")
         check("history marks a live run", r.get("replay") is None and r.get("exit") == 0)
 
     out, _, rc = run("--report", hist)
     check("--report runs", rc == 0)
     check("--report groups by engine/version", "fake" in out and "1.2.3" in out)
     check("--report aggregates t/s", "400.0 t/s" in out and "50.0 t/s" in out)
+    check("--report shows the GEN AGG column", "GEN AGG" in out)
 
     out, _, rc = run("--config", cfg_path, "--profile", "fake-plain", "--size", "40x150")
     check("plain log style runs", rc == 0)

@@ -19,7 +19,7 @@ paths stay local. Even before you write one, `--self-test` and `--profile fake` 
 ## What you see
 
 ```
-local b4521 my-model | up 12m34s | reqs 53 | prefill  281.4 t/s avg | generate   49.7 t/s avg | tok 8.2k calc 5.9M cached 21.4k gen | accept 78.5%
+local b4521 my-model | up 12m34s | reqs 53 | prefill  281.4 t/s avg | generate   49.7 t/s avg | generate all   84.2 t/s 1.7× | tok 8.2k calc 5.9M cached 21.4k gen | accept 78.5%
 LAST r53 3.1s ago | pre  465.6 t/s 334 tok | gen   50.8 t/s 287 tok | ttft 928ms | dur 6.6s | cache 99.7% 107.5k ctx 41.1% | draft 207/254 | queue 210ms
 ── log ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 2026-11-08 11:20:50 [WARN] [decode] draft model stalled, falling back to single-token step
@@ -28,6 +28,9 @@ LAST r53 3.1s ago | pre  465.6 t/s 334 tok | gen   50.8 t/s 287 tok | ttft 928ms
 
 * **Line 1 – engine identity + since-start averages.** Token-weighted, i.e. `total tokens /
   total time`, not a mean of per-request numbers, so a long request counts for more.
+  When the engine runs several sessions in parallel, `generate all` shows the aggregate
+  across them (tokens / seconds where *at least one* request decoded, overlaps counted
+  once) and the `×` is the average number of requests decoding together.
   `calc` is prefill work really done (`prompt_tokens - cached_tokens`); `cached` is what the
   prefix cache served for free. Green / yellow / red against thresholds.
 * **Line 2 – last completed request**: prefill and generation t/s, TTFT, wall duration,
@@ -37,6 +40,9 @@ LAST r53 3.1s ago | pre  465.6 t/s 334 tok | gen   50.8 t/s 287 tok | ttft 928ms
 
 Per-request time is derived from the engine's own numbers:
 `prefill_seconds += prefill_tokens / prefill_tps`, `gen_seconds += generated_tokens / decode_tps`.
+Those seconds overlap across concurrent sessions, so for the aggregate lmrun rebuilds each
+request's decode window (`completion timestamp − gen_seconds → completion timestamp`) and
+merges the windows.
 
 ## Configuration: `lmrun.json`
 
@@ -127,12 +133,13 @@ log): every tag in `log.quiet_tags` plus the events in `log.quiet_events_by_tag`
 
 Every finished run appends one JSON line to `history`: engine, version, `engine_meta`,
 profile, model, context, argv, elapsed/busy seconds, request and error counts, prefill and
-generation tokens with their seconds and averages, prompt/cached tokens with cache hit
+generation tokens with their seconds and averages, the decoding-wall seconds with the
+aggregate `wall_gen_tps` and `avg_decode_width`, prompt/cached tokens with cache hit
 rate, draft acceptance, the last request, exit code and the raw-log path.
 
 ```
-ENGINE  VERSION   RUNS  REQS  ERR  PREFILL    GENERATE  CACHE  GEN TOK  MODELS
-local   b4521       12   318    3  341.2 t/s   46.7 t/s  99.4%  412.5k  my-model
+ENGINE  VERSION   RUNS  REQS  ERR  PREFILL    GENERATE  GEN AGG  CACHE  GEN TOK  MODELS
+local   b4521       12   318    3  341.2 t/s   46.7 t/s  78.9 t/s  99.4%  412.5k  my-model
 ```
 
 `--report` (or `--report path\to\runs.jsonl`) prints that table; aggregate the JSONL itself
