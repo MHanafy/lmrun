@@ -17,22 +17,20 @@ Standby never engages, and the AMD screen-off throttle never applies. Process de
 releases the request; nothing persists after a clean stop. The request is held on AC
 only (releases on battery, re-takes on AC — a laptop must never stay awake in a bag).
 
-The pre-v7 design injected a no-op F15 keypress *continuously* as the keepalive;
-it existed only because the original PowerShell code used wrong ES flag
-constants (`0x4` = the unsupported `ES_USER_PRESENT` fails with err 87, which
-was misread as "display requests are rejected here"). That machinery — periodic
-injection, low-level hooks, event tagging — is gone; `GetLastInputInfo` is a
-pure human clock. The one survivor (v7.2) is the **release pulse**: a single
-F15 down+up injected exactly when the display-on request is released, so the
-OEM OLED screensaver doesn't engage instantly after a hours-long no-input run
-(and then keep the display lit). It is one-shot at release, never a keepalive.
+The old F15 *keepalive* (born from a wrong ES flag constant misread as "display
+requests are rejected here") is gone - periodic injection, hooks and event
+tagging all removed; `GetLastInputInfo` is a pure human clock. Its one
+survivor (v7.2) is the **release pulse**: a single F15 down+up exactly at
+request release, so the OEM OLED screensaver doesn't engage instantly after a
+hours-long no-input run (and then keep the display lit).
 
 Optionally (`--dark`) the worker also shows a pure-black topmost overlay: on the
 verified OLED panel, black pixels emit zero light, so the screen is physically dark
 while the display stays logically ON. It wakes on real human input (keys, mouse,
 touch, pen — verified) and re-blanks after N seconds of human idle. Brightness and
-the ambient-light sensor are never touched. `status` alarms (DEAD) when the control
-file outlives its pid — worker dead means protection gone.
+the ambient-light sensor are never touched. `status` alarms (DEAD) when the
+worker claim (`status.json`) outlives its pid — worker dead means protection
+gone.
 
 ## Use
 
@@ -40,21 +38,28 @@ file outlives its pid — worker dead means protection gone.
 $dk = "<skill-dir>\app\bin\awake.exe"
 & $dk start --minutes 90 --dark    # arm: keep-awake + dark overlay
 & $dk status                       # RUNNING + hold: ACTIVE = protected
-& $dk start --minutes 90           # renewal of a live worker = extend (never re-blanks)
-& $dk stop                         # cooperative stop (worker exits itself, ~1 s)
-& $dk renew-wait --minutes 90      # renewal alarm: fires with max(15 min, window/4) left
+& $dk start --minutes 90           # renewal = extend MY lease (never re-blanks; attaches to a live worker)
+& $dk stop                         # releases ONLY my lease; worker exits when the LAST live lease goes
+& $dk stop --all                   # OPERATOR release-everything (all leases + timers) - never from an agent task
+& $dk renew-wait --minutes 90      # renewal alarm for MY lease: fires with max(15 min, window/4) left
                                    # (override: --lead <min>) - run as an agent background job
-# options: --idle <s> (re-dark delay, default 180) --state-dir <path> (isolated instance)
+# options: --id <id> (lease identity: --id > $AWAKE_ID > $OPENCODE_SESSION_ID > 'default')
+#          --idle <s> (re-dark delay, default 180) --state-dir <path> (isolated instance)
 #          --lead <min> (renew-wait notice lead; 5 min proved below realized agent latency)
 # --heartbeat is removed (v7) and hard-errors if passed.
 ```
 
-CLI and worker talk through a small mailbox in `%LOCALAPPDATA%\Awake\`
-(`keeper.json` control file, `status.json` worker mirror, `awake.log` journal,
-`renewtimer.json` timer box, `retired.json` expired-window trail):
-`stop` only flips an intent flag and the worker retires itself cleanly; the
-force-kill is a backstop. A worker whose window expires leaves `retired.json`;
-a `start` finding that trail younger than ~2 minutes announces
+CLI and worker talk through a small state set in `%LOCALAPPDATA%\Awake\`
+(`leases.json` — one entry per consumer id, the single shared truth;
+`status.json` worker claim + mirror, `awake.log` journal, `retired.json`
+per-lease expired-window trail). Every lease write goes through a named mutex;
+reads never block. Each consumer (agent session) owns ONE lease — identity
+resolves `--id` > `$AWAKE_ID` > `$OPENCODE_SESSION_ID` — so `stop` releases
+ONLY the caller's lease and the worker exits when the LAST live lease goes;
+`stop --all` is the operator's release-everything. The effective window is the
+MAX over live leases, so a consumer can never shrink another's protection. A
+worker whose windows all expire leaves `retired.json` trails;
+a `start` finding ITS OWN trail younger than ~2 minutes announces
 `RENEWAL MISSED - WINDOW HAD EXPIRED` (the renewal lost the race with the
 retire — for a dark window the dark phase is gone) instead of silently
 re-arming lit.
@@ -76,6 +81,7 @@ by AOT/trimming. During development `dotnet run awake.cs -- <verb>` works from `
 | --- | --- |
 | `app/awake.cs` | the app (source-only; the current implementation) |
 | `SKILL.md` | the opencode skill: doctrine, command surface, renewal loop, rules |
+| `TASK-*.md` | design briefs, one per major revision |
 | `TUNING-NOTES.md` | maintainer history: measurements, bug post-mortems, decisions |
 
 The tuning is Windows 11 + AMD APU (Modern Standby) specific — treat it as a worked
